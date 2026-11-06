@@ -48,11 +48,21 @@ upstream file after reverting the local `semver` import).
    directory argument).
 3. **`npm pack` is the contract.** The package `files` whitelist must be exactly
    what a user needs at runtime: `lib/`, `ui/`, `locale/`, `icon.svg`,
-   `cordis.patch.yml`, `README.md`, `LICENSE`, `NOTICE` — a tarball therefore has
-   18 entries including `package.json`. Tests, tools, docs, this file, and any
+   `cordis.patch.yml`, `README.md`, `LICENSE`, `NOTICE`. Note that npm always
+   ships files named `readme*` regardless of the whitelist, so the package's
+   `README.zh.md` is packed as well: the tarball has 19 entries (the whitelist,
+   `package.json`, and `README.zh.md`). Tests, tools, docs, this file, and any
    local verification report are never published.
-4. **README is bilingual and complete in both languages**: full English first,
-   then `---`, then full Chinese. Not a summary in the second language.
+4. **READMEs come in two files, kept in sync.** Every package (and the
+   repository root) ships `README.md` in English and `README.zh.md` in Chinese.
+   Each file is the *complete* document in its language, not a summary. The root
+   pair cross-links with relative links (`English | [中文](README.zh.md)` and
+   `[English](README.md) | 中文`). A package's Chinese link must be an **absolute
+   GitHub URL** because npm renders the package README without resolving relative
+   links. `README.zh.md` is not listed in the package `files` whitelist; npm,
+   however, always publishes files named `readme*`, so it still rides along in
+   the tarball (npm renders only `README.md`; the Chinese file is there for
+   whoever unpacks the package). Both files must be updated in the same change.
 5. **No machine-specific data.** No absolute paths, no user names, no session
    ids, no profile paths, no secrets. See §6.
 6. **Versioning**: SemVer; `engines.dsh` must be a SemVer range and is mirrored
@@ -144,7 +154,7 @@ npm test                # all tests (node --test at the root; includes scripts/i
 npm run validate        # validate index.json with the vendored validator
 npm run index           # regenerate index.json from git HEAD
 npm run index:check     # index matches manifests + pinned commits contain the versions
-npm run check           # sentinel + test + validate
+npm run check           # sentinel + tests + validate + index:check
 ```
 
 For the index gate specifically: `npm run index:check` is safe to run after

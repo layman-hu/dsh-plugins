@@ -4,6 +4,17 @@ All notable changes to this repository are documented here. Per-package
 versions follow SemVer and are listed in each package's `package.json`; this
 file records the repository-level milestones that matter to users.
 
+## Unreleased
+
+### Changed
+
+- Docs: split the bilingual README into `README.md` (English) and
+  `README.zh.md` (Chinese), for the repository root and for
+  `packages/dsh-desktop-question-popup`. Both files stay complete and are kept in
+  sync. The package `files` whitelist is unchanged, but npm always publishes
+  files named `readme*`, so the package tarball now has 19 entries (the
+  whitelist, `package.json`, and `README.zh.md`).
+
 ## 0.1.0 — 2026-11-07
 
 First public snapshot of the monorepo (not yet published to npm).
