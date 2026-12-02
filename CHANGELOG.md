@@ -4,7 +4,17 @@ All notable changes to this repository are documented here. Per-package
 versions follow SemVer and are listed in each package's `package.json`; this
 file records the repository-level milestones that matter to users.
 
-## Unreleased
+## 0.1.1 - 2026-12-02
+
+### Added
+
+- Focus-aware popup: while the DSH window itself has focus the popup stays hidden
+  (the question keeps waiting and the DSH card remains answerable) and it
+  re-appears at the remembered position/height, topmost, once DSH loses focus.
+  A question that arrives while DSH is focused is not flashed at all. Configurable
+  with `hideWhenDshFocused` (default `true`) and `dshFocusProcesses`
+  (default `["DeepSeek Harness"]`); a failed focus probe is fail-open and focus
+  changes never answer or end the question.
 
 ### Changed
 
@@ -14,10 +24,16 @@ file records the repository-level milestones that matter to users.
   sync. The package `files` whitelist is unchanged, but npm always publishes
   files named `readme*`, so the package tarball now has 19 entries (the
   whitelist, `package.json`, and `README.zh.md`).
+- The desktop popup is now **movable**: a user drag is detected from the live
+  window rect, page-height updates keep the dragged top-left corner (only the
+  height changes) instead of snapping back to the bottom-right corner, the
+  position is remembered across questions/restarts in
+  `%TEMP%\dsh-question-popup\window-position.json` (`rememberPosition: true` by
+  default), and a window dragged outside the work area is pulled back in.
 
 ## 0.1.0 — 2026-11-07
 
-First public snapshot of the monorepo (not yet published to npm).
+First public snapshot of the monorepo; `@layman-hu/dsh-desktop-question-popup@0.1.0` was published to npm on 2026-11-06T17:22:45Z.
 
 ### Added
 

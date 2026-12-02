@@ -11,6 +11,9 @@ test('empty config yields the documented defaults', () => {
     minHeight: 240,
     maxHeight: 620,
     margin: 12,
+    rememberPosition: true,
+    hideWhenDshFocused: true,
+    dshFocusProcesses: ['DeepSeek Harness'],
     edgePath: undefined,
     shellPath: undefined,
     userDataDir: normalizeConfig(undefined).userDataDir,
@@ -30,6 +33,9 @@ test('valid overrides are kept and rounded values are rejected as malformed', ()
     minHeight: 200,
     maxHeight: 700,
     margin: 20,
+    rememberPosition: false,
+    hideWhenDshFocused: false,
+    dshFocusProcesses: ['DeepSeek Harness', 'deepseek-harness-dev', '  DeepSeek Harness  ', ''],
     edgePath: 'C:\\Edge\\msedge.exe',
     shellPath: 'pwsh.exe',
     userDataDir: 'C:\\tmp\\profile',
@@ -41,6 +47,9 @@ test('valid overrides are kept and rounded values are rejected as malformed', ()
   assert.equal(config.timeout, 30)
   assert.equal(config.width, 500)
   assert.equal(config.margin, 20)
+  assert.equal(config.rememberPosition, false)
+  assert.equal(config.hideWhenDshFocused, false)
+  assert.deepEqual(config.dshFocusProcesses, ['DeepSeek Harness', 'deepseek-harness-dev'])
   assert.equal(config.debugPort, 9334)
   assert.equal(config.edgePath, 'C:\\Edge\\msedge.exe')
   assert.equal(config.userDataDir, 'C:\\tmp\\profile')
@@ -54,6 +63,9 @@ test('malformed values fall back instead of throwing', () => {
   assert.equal(config.debugPort, 0)
   assert.equal(config.edgePath, undefined)
   assert.equal(config.enabled, true)
+  assert.equal(config.rememberPosition, true)
+  assert.equal(config.hideWhenDshFocused, true)
+  assert.deepEqual(config.dshFocusProcesses, ['DeepSeek Harness'])
 })
 
 test('non-object config is treated as empty', () => {

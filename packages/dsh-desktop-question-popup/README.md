@@ -20,7 +20,13 @@ adds a second, native-feeling surface for it:
 - submitting from the popup returns that answer to the model and the DSH card
   disappears; answering in DSH hides the popup;
 - closing the popup (button or Esc) produces **no answer** — DSH keeps waiting,
-  and you can still answer there.
+  and you can still answer there;
+- the window can be **dragged**: a position you pick survives page-height
+  updates for that question, is remembered for later questions (and across DSH
+  restarts), and is pulled back inside the work area if dragged off-screen;
+- it **hides while the DSH window has focus** and comes back when DSH loses
+  focus — focus changes never answer or end the question, and the DSH card stays
+  answerable throughout (configurable with `hideWhenDshFocused: false`).
 
 The popup is opened lazily on the first question (helper process + Edge `--app`
 window), hidden while idle, and torn down when the bundle is disabled.
@@ -77,7 +83,7 @@ plugin_manager install_bundle  target=git+https://github.com/layman-hu/dsh-plugi
 npm (after the package is published):
 
 ```
-plugin_manager install_bundle  target=@layman-hu/dsh-desktop-question-popup@0.1.0
+plugin_manager install_bundle  target=@layman-hu/dsh-desktop-question-popup@0.1.1
 ```
 
 Both paths mount the bundle's `cordis.patch.yml` (one host-plane row). No preset
@@ -95,11 +101,23 @@ All fields are optional; the bundle patch uses the defaults.
 | `width` | `460` | window width in DIP |
 | `minHeight` / `maxHeight` | `240` / `620` | content height clamp in DIP |
 | `margin` | `12` | right/bottom margin from the work area, in DIP |
+| `rememberPosition` | `true` | remember the position you dragged the popup to (`%TEMP%\dsh-question-popup\window-position.json`); `false` restores the bottom-right corner for every question |
+| `hideWhenDshFocused` | `true` | hide the popup while the DSH window itself has focus and re-show it when DSH loses focus; focus changes never answer or end the question (`false` = previous always-visible behaviour) |
+| `dshFocusProcesses` | `["DeepSeek Harness"]` | process names counted as "DSH is focused" (case-insensitive, `.exe` suffix optional) |
 | `edgePath` | auto-detected | `msedge.exe` path |
 | `shellPath` | auto-detected | helper host (`pwsh.exe` first, then `powershell.exe`) |
 | `userDataDir` | `%TEMP%\dsh-question-popup\edge-profile` | dedicated Edge profile |
 | `logFile` | `%TEMP%\dsh-question-popup\popup.log` | one-line diagnostics |
 | `debugPort` | `0` | non-zero exposes Chromium DevTools on that loopback port (development only) |
+
+Resetting the position: the state file is read **once, at plugin launch/reload**.
+Deleting `%TEMP%\dsh-question-popup\window-position.json` while the plugin is
+running does **not** take effect immediately — reload the plugin (bump both the
+profile entry `id` and its `?rev=`) or restart DSH, and the next question opens in
+the bottom-right corner again. `rememberPosition: false` likewise applies from the
+next reload onward (nothing is read or written after that). Verified end-to-end on
+2026-11-10: deleting the file and bumping `?rev` made the next popup open at
+1235,609 (bottom-right).
 
 ## Behavior and semantics
 
@@ -111,6 +129,8 @@ All fields are optional; the bundle patch uses the defaults.
 | popup unavailable (not Windows, no Edge, helper failure, page not ready) | logged once, all questions take the native path; never blocks and never throws at the tool |
 | user closes the popup | no answer is produced; DSH keeps waiting and remains answerable |
 | a second question while a popup is open | the second one uses the native dialog (no stacked windows) |
+| you drag the popup (title bar) | it is **not** snapped back: page height changes keep your top-left corner and only adjust the height; the position is remembered for later questions; dragging it off-screen pulls it back into the work area |
+| DSH gains focus | the popup hides (**no answer** is produced and the question keeps waiting — the DSH card is still answerable); when DSH loses focus it re-appears at the same position/height, topmost |
 | timed wait expires | tool returns `{ pending: true, callId, message }`; popup hides |
 | bundle disabled/uninstalled | shadowed registration removed; the shipped legacy tool returns |
 

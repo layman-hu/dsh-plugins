@@ -65,7 +65,7 @@ plugin_manager install_bundle  target=git+https://github.com/layman-hu/dsh-plugi
 npm（发布之后）：
 
 ```
-plugin_manager install_bundle  target=@layman-hu/dsh-desktop-question-popup@0.1.0
+plugin_manager install_bundle  target=@layman-hu/dsh-desktop-question-popup@0.1.1
 ```
 
 两种方式都会挂载该包的 `cordis.patch.yml`，**不会**修改 agent preset 或

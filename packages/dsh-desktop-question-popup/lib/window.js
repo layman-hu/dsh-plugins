@@ -9,9 +9,9 @@
 // with no node_modules; anything else would silently fail to load).
 
 import { spawn, execFile } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 
 /** Fixed window title; the helper finds the HWND by this prefix. */
 export const POPUP_TITLE = 'DSH · 需要你的选择'
@@ -24,6 +24,10 @@ const DEFAULT_MIN_HEIGHT = 240
 const DEFAULT_MAX_HEIGHT = 620
 const DEFAULT_MARGIN = 12
 const INITIAL_SHOW_HEIGHT = 260
+/** A live rect this many DIP away from the last placed rect counts as a user drag. */
+const DEFAULT_TOLERANCE = 2
+/** Remembered user position, under the same scratch dir as the log. */
+export const DEFAULT_POSITION_FILE = join(tmpdir(), 'dsh-question-popup', 'window-position.json')
 
 /**
  * Clamp a desired content height into the popup's allowed range.
@@ -83,6 +87,245 @@ function positiveInteger(value, fallback) {
 
 function nonNegativeInteger(value, fallback) {
   return Number.isFinite(value) && value >= 0 ? Math.round(value) : fallback
+}
+
+function clampNumber(value, min, max) {
+  const number = Number.isFinite(value) ? Math.round(value) : min
+  return Math.min(max, Math.max(min, number))
+}
+
+/**
+ * Normalize an `{x, y}` anchor. Returns undefined unless both are finite numbers.
+ * @param {unknown} value - candidate anchor.
+ * @returns {{ x: number, y: number } | undefined} rounded integer anchor.
+ */
+export function normalizeAnchor(value) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const { x, y } = value
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return undefined
+  return { x: Math.round(x), y: Math.round(y) }
+}
+
+/** Process names that count as "the DSH window is focused"; matching is case-insensitive. */
+export const DEFAULT_DSH_FOCUS_PROCESSES = ['DeepSeek Harness']
+
+/**
+ * Normalize the configured focus-process list: strings only, trimmed, non-empty,
+ * case-insensitively de-duplicated, falling back to the DSH default when empty.
+ * @param {unknown} value - configured list (or anything).
+ * @returns {string[]} usable process names.
+ */
+export function normalizeFocusProcesses(value) {
+  const list = Array.isArray(value) ? value : []
+  const seen = new Set()
+  const result = []
+  for (const entry of list) {
+    if (typeof entry !== 'string') continue
+    const name = entry.trim()
+    if (name.length === 0) continue
+    const key = name.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    result.push(name)
+  }
+  return result.length > 0 ? result : [...DEFAULT_DSH_FOCUS_PROCESSES]
+}
+
+function baseProcessName(value) {
+  const name = String(value ?? '').trim().toLowerCase()
+  return name.endsWith('.exe') ? name.slice(0, -4) : name
+}
+
+/**
+ * Whether a foreground process name is one of the configured DSH processes.
+ * `DeepSeek Harness.exe`, `deepseek harness` and `DeepSeek Harness` all match.
+ * @param {unknown} processName - foreground process name from the helper.
+ * @param {string[]} patterns - configured names.
+ * @returns {boolean} true when the foreground window belongs to DSH.
+ */
+export function matchesFocusProcess(processName, patterns) {
+  const actual = baseProcessName(processName)
+  if (actual.length === 0) return false
+  const list = Array.isArray(patterns) ? patterns : DEFAULT_DSH_FOCUS_PROCESSES
+  return list.some((pattern) => baseProcessName(pattern) === actual)
+}
+
+/**
+ * Normalize a `{x, y, width, height}` rect. Returns undefined unless all four are
+ * finite numbers (the helper reports numbers for real windows).
+ * @param {unknown} value - candidate rect.
+ * @returns {{ x: number, y: number, width: number, height: number } | undefined} rounded rect.
+ */
+export function normalizeRect(value) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const { x, y, width, height } = value
+  if (![x, y, width, height].every((member) => Number.isFinite(member))) return undefined
+  return { x: Math.round(x), y: Math.round(y), width: Math.round(width), height: Math.round(height) }
+}
+
+/**
+ * Clamp a window rect fully inside a work area, keeping the requested size when
+ * it fits and shrinking it only when the work area is smaller than the window.
+ * @param {{ x?: number, y?: number, width?: number, height?: number }} rect - desired rect in DIP.
+ * @param {{ x: number, y: number, width: number, height: number }} workArea - work area in DIP.
+ * @param {{ margin?: number }} [options] - required distance from the work-area edges.
+ * @returns {{ x: number, y: number, width: number, height: number }} the clamped rect.
+ */
+export function clampRectToWorkArea(rect, workArea, options = {}) {
+  const area = normalizeWorkArea(workArea)
+  const margin = nonNegativeInteger(options.margin, 0)
+  const requested = rect !== null && typeof rect === 'object' ? rect : {}
+  const maxWidth = Math.max(120, area.width - 2 * margin)
+  const maxHeight = Math.max(80, area.height - 2 * margin)
+  const width = Math.min(positiveInteger(requested.width, DEFAULT_WIDTH), maxWidth)
+  const height = Math.min(
+    clampHeight(requested.height, DEFAULT_MIN_HEIGHT, DEFAULT_MAX_HEIGHT),
+    maxHeight
+  )
+  const minX = area.x + margin
+  const minY = area.y + margin
+  const maxX = Math.max(minX, area.x + area.width - width - margin)
+  const maxY = Math.max(minY, area.y + area.height - height - margin)
+  return {
+    x: clampNumber(requested.x, minX, maxX),
+    y: clampNumber(requested.y, minY, maxY),
+    width,
+    height
+  }
+}
+
+/**
+ * Choose where the popup should be placed.
+ *
+ * A drag is detected when the window is visible, a previous placement is known,
+ * and the live rect differs from it by more than `tolerance` DIP (the hidden
+ * offscreen rect Edge uses while idle is never visible, so it never counts).
+ * With a known anchor the top-left corner is preserved and only the height is
+ * adjusted; without one the window goes to the bottom-right corner.
+ *
+ * @param {{ x: number, y: number, width: number, height: number }} workArea - work area in DIP.
+ * @param {object} options - placement inputs.
+ * @param {number} [options.width] - window width in DIP.
+ * @param {number} [options.height] - desired height in DIP.
+ * @param {{ x: number, y: number }} [options.anchor] - remembered/user top-left corner.
+ * @param {{ x: number, y: number, width: number, height: number }} [options.lastPlacedRect] - last rect this window placed.
+ * @param {{ x: number, y: number }} [options.liveRect] - current rect read from the desktop.
+ * @param {boolean} [options.visible] - whether the window is currently visible.
+ * @param {number} [options.margin] - right/bottom margin for the default corner placement.
+ * @param {number} [options.minHeight] - minimum height.
+ * @param {number} [options.maxHeight] - maximum height.
+ * @param {number} [options.tolerance] - drag-detection threshold in DIP.
+ * @returns {{ rect: { x: number, y: number, width: number, height: number }, anchor?: { x: number, y: number }, moved: boolean }}
+ *   the rect to place, the anchor to remember, and whether the user dragged the window.
+ */
+export function choosePopupRect(workArea, options = {}) {
+  const area = normalizeWorkArea(workArea)
+  const margin = nonNegativeInteger(options.margin, DEFAULT_MARGIN)
+  const minHeight = nonNegativeInteger(options.minHeight, DEFAULT_MIN_HEIGHT)
+  const maxHeight = nonNegativeInteger(options.maxHeight, DEFAULT_MAX_HEIGHT)
+  const tolerance = nonNegativeInteger(options.tolerance, DEFAULT_TOLERANCE)
+  const width = Math.min(positiveInteger(options.width, DEFAULT_WIDTH), Math.max(120, area.width - 2 * margin))
+  const height = Math.min(clampHeight(options.height, minHeight, maxHeight), Math.max(80, area.height - 2 * margin))
+
+  let anchor = normalizeAnchor(options.anchor)
+  let moved = false
+  const live = options.liveRect
+  const last = options.lastPlacedRect
+  if (options.visible === true && live !== undefined && last !== undefined) {
+    const dx = Math.abs(Number(live.x) - Number(last.x))
+    const dy = Math.abs(Number(live.y) - Number(last.y))
+    if (dx > tolerance || dy > tolerance) {
+      anchor = { x: Math.round(Number(live.x)), y: Math.round(Number(live.y)) }
+      moved = true
+    }
+  }
+
+  if (anchor !== undefined) {
+    const rect = clampRectToWorkArea({ x: anchor.x, y: anchor.y, width, height }, area, { margin: 0 })
+    return { rect, anchor: { x: rect.x, y: rect.y }, moved }
+  }
+  return {
+    rect: computePopupRect(area, { width, height, margin, minHeight, maxHeight }),
+    anchor: undefined,
+    moved
+  }
+}
+
+/**
+ * Remembers the user's popup position across questions and DSH restarts.
+ * Disabled with `rememberPosition: false`: nothing is read or written.
+ */
+export class PositionStore {
+  /**
+   * @param {object} options - store identity.
+   * @param {string} [options.filePath] - JSON file holding `{x, y}`.
+   * @param {boolean} [options.enabled] - when false the store is inert.
+   * @param {(line: string) => void} [options.logger] - one-line diagnostic sink.
+   */
+  constructor({ filePath, enabled = true, logger } = {}) {
+    this.filePath = typeof filePath === 'string' && filePath.length > 0 ? filePath : DEFAULT_POSITION_FILE
+    this.enabled = enabled !== false
+    this.logger = logger ?? (() => {})
+  }
+
+  /**
+   * Read a remembered anchor, discarding it when unknown or outside the work area.
+   * @param {{ x: number, y: number, width: number, height: number }} workArea - current work area.
+   * @returns {{ x: number, y: number } | undefined} stored anchor, when valid.
+   */
+  load(workArea) {
+    if (!this.enabled) return undefined
+    let parsed
+    try {
+      parsed = JSON.parse(readFileSync(this.filePath, 'utf8'))
+    } catch {
+      return undefined
+    }
+    const anchor = normalizeAnchor(parsed)
+    if (anchor === undefined) {
+      this.logger(`ignoring invalid window position file ${this.filePath}`)
+      return undefined
+    }
+    const area = normalizeWorkArea(workArea)
+    if (anchor.x < area.x || anchor.x > area.x + area.width - 1 || anchor.y < area.y || anchor.y > area.y + area.height - 1) {
+      this.logger(`ignoring remembered window position ${anchor.x},${anchor.y}: outside the work area`)
+      return undefined
+    }
+    return anchor
+  }
+
+  /**
+   * Remember one anchor. Failures are logged and never break the popup.
+   * @param {{ x: number, y: number } | undefined} anchor - anchor to persist.
+   * @param {{ x: number, y: number, width: number, height: number }} workArea - current work area.
+   * @returns {boolean} whether the anchor was written.
+   */
+  save(anchor, workArea) {
+    if (!this.enabled) return false
+    const normalized = normalizeAnchor(anchor)
+    if (normalized === undefined) return false
+    const area = normalizeWorkArea(workArea)
+    const value = {
+      x: clampNumber(normalized.x, area.x, area.x + area.width - 1),
+      y: clampNumber(normalized.y, area.y, area.y + area.height - 1)
+    }
+    const text = `${JSON.stringify(value, null, 2)}\n`
+    try {
+      mkdirSync(dirname(this.filePath), { recursive: true })
+      const temporary = `${this.filePath}.tmp`
+      writeFileSync(temporary, text, 'utf8')
+      renameSync(temporary, this.filePath)
+      return true
+    } catch (error) {
+      try {
+        writeFileSync(this.filePath, text, 'utf8')
+        return true
+      } catch (fallbackError) {
+        this.logger(`could not save window position: ${String(fallbackError?.message ?? error?.message ?? fallbackError)}`)
+        return false
+      }
+    }
+  }
 }
 
 /**
@@ -258,6 +501,9 @@ export class PopupWindow {
    * @param {number} [options.minHeight] - minimum content height.
    * @param {number} [options.maxHeight] - maximum content height.
    * @param {number} [options.margin] - right/bottom screen margin.
+   * @param {boolean} [options.rememberPosition] - remember a dragged position across questions/restarts.
+   * @param {string} [options.positionPath] - state file for the remembered position.
+   * @param {number} [options.tolerance] - drag-detection threshold in DIP.
    * @param {number} [options.debugPort] - enables Chromium remote debugging when set.
    * @param {(line: string) => void} [options.logger] - one-line diagnostic sink.
    */
@@ -268,8 +514,17 @@ export class PopupWindow {
     this.minHeight = nonNegativeInteger(options.minHeight, DEFAULT_MIN_HEIGHT)
     this.maxHeight = nonNegativeInteger(options.maxHeight, DEFAULT_MAX_HEIGHT)
     this.margin = nonNegativeInteger(options.margin, DEFAULT_MARGIN)
+    this.tolerance = nonNegativeInteger(options.tolerance, DEFAULT_TOLERANCE)
+    this.rememberPosition = options.rememberPosition !== false
+    this.dshFocusProcesses = normalizeFocusProcesses(options.dshFocusProcesses)
+    this.focusProbeFailedLogged = false
     this.debugPort = Number.isFinite(options.debugPort) && options.debugPort > 0 ? Math.round(options.debugPort) : undefined
     this.logger = options.logger ?? (() => {})
+    this.positionStore = new PositionStore({
+      filePath: options.positionPath,
+      enabled: this.rememberPosition,
+      logger: this.logger
+    })
     this.helper = new HelperClient({ shellPath: options.shellPath, helperPath: options.helperPath, logger: this.logger })
     this.edge = undefined
     this.hwnd = 0
@@ -278,6 +533,10 @@ export class PopupWindow {
     this.visible = false
     this.topmost = false
     this.rect = undefined
+    /** Top-left corner to keep: the remembered position or the user's latest drag. */
+    this.anchor = undefined
+    /** Last rect this window placed; a live rect further away means the user dragged it. */
+    this.lastPlacedRect = undefined
   }
 
   /**
@@ -289,6 +548,13 @@ export class PopupWindow {
     await this.helper.start()
     const area = await this.helper.call('workarea')
     this.workArea = normalizeWorkArea(area)
+    const remembered = this.positionStore.load(this.workArea)
+    if (remembered !== undefined) {
+      this.anchor = remembered
+      this.logger(`remembered window position ${String(remembered.x)},${String(remembered.y)}`)
+    } else if (this.rememberPosition) {
+      this.logger('no remembered window position; the popup starts in the bottom-right corner')
+    }
     const initial = computePopupRect(this.workArea, {
       width: this.width,
       height: INITIAL_SHOW_HEIGHT,
@@ -359,20 +625,25 @@ export class PopupWindow {
   }
 
   /**
-   * Show the window bottom-right and topmost at the given content height.
-   * Re-asserts the topmost bit because Chromium can revert it while it finishes
-   * showing a window (measured: SetWindowPos succeeds but WS_EX_TOPMOST clears).
+   * Show the window at the remembered/user position (or bottom-right when none)
+   * and topmost at the given content height.
+   *
+   * A drag is detected from a live rect that differs from the last rect this
+   * window placed, so a position the user chose is never snapped back when the
+   * page reports a new height. Re-asserts the topmost bit because Chromium can
+   * revert it while it finishes showing a window (measured: SetWindowPos succeeds
+   * but WS_EX_TOPMOST clears).
    * @param {number} height - desired content height in DIP.
    * @returns {Promise<void>} resolves after the helper placed the window.
    */
   async show(height) {
     if (this.hwnd === 0) throw new Error('popup window is not attached')
     this.height = clampHeight(height, this.minHeight, this.maxHeight)
-    const rect = this.#rectFor(this.height)
+    const decision = await this.#decideRect(this.height)
     // Place + show WITHOUT the topmost bit, then assert topmost as a separate call
     // after the window has settled: measured, a topmost request bundled with the
     // show/move is silently reverted by Chromium/Edge.
-    let status = await this.helper.call('show', { hwnd: this.hwnd, topmost: false, ...rect }, 6000)
+    let status = await this.helper.call('show', { hwnd: this.hwnd, topmost: false, ...decision.rect }, 6000)
     await delay(400)
     status = await this.helper.call('topmost', { hwnd: this.hwnd })
     for (let attempt = 0; attempt < 5 && status?.topmost !== true; attempt += 1) {
@@ -381,8 +652,64 @@ export class PopupWindow {
     }
     this.visible = status?.visible === true
     this.topmost = status?.topmost === true
-    this.rect = status?.rect ?? rect
-    this.logger(`popup placed at ${String(rect.x)},${String(rect.y)} ${String(rect.width)}x${String(rect.height)} topmost=${String(this.topmost)}`)
+    this.rect = normalizeRect(status?.rect) ?? decision.rect
+    this.lastPlacedRect = { ...this.rect }
+    this.logger(`popup placed at ${String(this.rect.x)},${String(this.rect.y)} ${String(this.rect.width)}x${String(this.rect.height)} topmost=${String(this.topmost)} anchor=${this.anchor === undefined ? 'bottom-right' : `${String(this.anchor.x)},${String(this.anchor.y)}`}`)
+  }
+
+  /**
+   * Resize the window for a new content height. When the user dragged it, the
+   * top-left corner is preserved and only the height changes; otherwise the
+   * bottom-right corner stays anchored.
+   * @param {number} height - desired content height in DIP.
+   * @returns {Promise<void>} resolves after the helper placed the window.
+   */
+  async resize(height) {
+    if (this.hwnd === 0) return
+    const next = clampHeight(height, this.minHeight, this.maxHeight)
+    if (next === this.height) return
+    this.height = next
+    const decision = await this.#decideRect(next)
+    await this.helper.call('place', { hwnd: this.hwnd, topmost: true, ...decision.rect })
+    this.rect = decision.rect
+    this.lastPlacedRect = { ...decision.rect }
+    this.logger(`popup height updated to ${String(decision.rect.height)} at ${String(decision.rect.x)},${String(decision.rect.y)} (anchor=${this.anchor === undefined ? 'bottom-right' : 'user'})`)
+  }
+
+  /**
+   * Watchdog probe used by the session: records a user drag as the new anchor and
+   * pulls a window that was dragged off the work area back inside. Returns the
+   * live status so callers can also detect a closed window.
+   * @returns {Promise<{ exists: boolean, visible: boolean, topmost: boolean, rect?: object }>} live state.
+   */
+  async syncGeometry() {
+    const status = await this.status()
+    if (status?.exists !== true || status.visible !== true) return status
+    const live = normalizeRect(status.rect)
+    if (live === undefined) return status
+    const area = this.workArea ?? normalizeWorkArea(undefined)
+    let target
+    if (this.#draggedSinceLastPlace(live)) {
+      target = clampRectToWorkArea({ x: live.x, y: live.y, width: live.width, height: live.height }, area, { margin: 0 })
+      this.anchor = { x: target.x, y: target.y }
+      this.#rememberAnchor()
+      this.logger(`popup moved by user to ${String(this.anchor.x)},${String(this.anchor.y)}`)
+    } else {
+      const clamped = clampRectToWorkArea({ ...live }, area, { margin: 0 })
+      if (clamped.x !== live.x || clamped.y !== live.y || clamped.width !== live.width || clamped.height !== live.height) {
+        target = clamped
+        this.logger(`popup clamped into the work area at ${String(clamped.x)},${String(clamped.y)}`)
+      }
+    }
+    if (target !== undefined && (target.x !== live.x || target.y !== live.y)) {
+      await this.helper.call('place', { hwnd: this.hwnd, topmost: true, ...target })
+      this.rect = target
+      this.lastPlacedRect = { ...target }
+    } else {
+      this.rect = live
+      this.lastPlacedRect = { ...live }
+    }
+    return status
   }
 
   /**
@@ -401,29 +728,77 @@ export class PopupWindow {
     }
   }
 
-  /**
-   * Resize the window while keeping the bottom-right corner anchored.
-   * @param {number} height - desired content height in DIP.
-   * @returns {Promise<void>} resolves after the helper placed the window.
-   */
-  async resize(height) {
-    if (this.hwnd === 0) return
-    const next = clampHeight(height, this.minHeight, this.maxHeight)
-    if (next === this.height) return
-    this.height = next
-    const rect = this.#rectFor(next)
-    await this.helper.call('place', { hwnd: this.hwnd, topmost: true, ...rect })
-  }
-
   /** Hide the window without stopping the browser process. */
   async hide() {
     this.visible = false
+    if (!this.rememberPosition) this.anchor = undefined
     if (this.hwnd === 0) return
     try {
       await this.helper.call('hide', { hwnd: this.hwnd })
     } catch (error) {
       this.logger(`hide failed: ${String(error?.message ?? error)}`)
     }
+  }
+
+  /**
+   * Whether the foreground window belongs to DSH itself.
+   * Read-only probe: the helper reports the foreground process name. Any probe
+   * failure returns undefined (the caller treats that as "unknown, stay visible",
+   * i.e. fail-open) and logs once instead of spamming the 500 ms watchdog.
+   * @returns {Promise<boolean | undefined>} focused, not focused, or unknown.
+   */
+  async isDshFocused() {
+    if (this.hwnd === 0) return undefined
+    let info
+    try {
+      info = await this.helper.call('foreground', {}, 2000)
+    } catch (error) {
+      if (!this.focusProbeFailedLogged) {
+        this.focusProbeFailedLogged = true
+        this.logger(`foreground probe failed: ${String(error?.message ?? error)}`)
+      }
+      return undefined
+    }
+    const processName = typeof info?.processName === 'string' ? info.processName : ''
+    if (processName.length === 0) {
+      if (!this.focusProbeFailedLogged) {
+        this.focusProbeFailedLogged = true
+        this.logger('foreground probe returned no process name; keeping the popup visible')
+      }
+      return undefined
+    }
+    if (this.focusProbeFailedLogged) {
+      this.focusProbeFailedLogged = false
+      this.logger('foreground probe recovered')
+    }
+    return matchesFocusProcess(processName, this.dshFocusProcesses)
+  }
+
+  /**
+   * Hide the popup because DSH gained focus. Unlike `hide()`, this keeps the
+   * remembered/current anchor so `restoreFromFocus()` puts the window back in the
+   * same place; it does not touch the browser process or the question.
+   * @returns {Promise<void>} resolves after the native hide call.
+   */
+  async hideForFocus() {
+    this.visible = false
+    if (this.hwnd === 0) return
+    try {
+      await this.helper.call('hide', { hwnd: this.hwnd })
+    } catch (error) {
+      this.logger(`focus hide failed: ${String(error?.message ?? error)}`)
+    }
+  }
+
+  /**
+   * Show the popup again after DSH lost focus, at the remembered position and the
+   * requested (or current) content height, re-asserting topmost.
+   * @param {number} [height] - content height to restore with.
+   * @returns {Promise<void>} resolves after the window is placed and topmost.
+   */
+  async restoreFromFocus(height = this.height) {
+    if (this.hwnd === 0) return
+    await this.show(height)
   }
 
   /**
@@ -440,15 +815,66 @@ export class PopupWindow {
     return status ?? { exists: false, visible: false, topmost: false }
   }
 
-  #rectFor(height) {
+  /**
+   * Read the live state for a placement decision. A probe failure is not fatal:
+   * the decision then falls back to the remembered anchor or the bottom-right
+   * corner.
+   * @returns {Promise<{ exists: boolean, visible: boolean, topmost: boolean, rect?: object } | undefined>} live state.
+   */
+  async #liveState() {
+    if (this.hwnd === 0) return undefined
+    try {
+      return await this.status()
+    } catch (error) {
+      this.logger(`window status probe failed: ${String(error?.message ?? error)}`)
+      return undefined
+    }
+  }
+
+  /**
+   * Decide the rect to place, recording a user drag as the new anchor.
+   * @param {number} height - content height in DIP.
+   * @returns {Promise<{ rect: { x: number, y: number, width: number, height: number } }>} placement decision.
+   */
+  async #decideRect(height) {
     const area = this.workArea ?? normalizeWorkArea(undefined)
-    return computePopupRect(area, {
+    const live = await this.#liveState()
+    const decision = choosePopupRect(area, {
       width: this.width,
       height,
       margin: this.margin,
       minHeight: this.minHeight,
-      maxHeight: this.maxHeight
+      maxHeight: this.maxHeight,
+      tolerance: this.tolerance,
+      anchor: this.anchor,
+      lastPlacedRect: this.lastPlacedRect,
+      liveRect: live?.visible === true ? normalizeRect(live.rect) : undefined,
+      visible: live?.visible === true
     })
+    if (decision.anchor !== undefined) {
+      if (decision.moved) this.logger(`user drag detected; keeping ${String(decision.anchor.x)},${String(decision.anchor.y)}`)
+      this.anchor = decision.anchor
+    }
+    if (decision.moved) this.#rememberAnchor()
+    return decision
+  }
+
+  /**
+   * Whether the live rect moved away from the last rect this window placed.
+   * @param {{ x: number, y: number }} live - live top-left corner.
+   * @returns {boolean} true when the difference exceeds the tolerance.
+   */
+  #draggedSinceLastPlace(live) {
+    const last = this.lastPlacedRect
+    if (last === undefined) return false
+    return Math.abs(live.x - last.x) > this.tolerance || Math.abs(live.y - last.y) > this.tolerance
+  }
+
+  /** Persist the current anchor when position memory is enabled. */
+  #rememberAnchor() {
+    if (this.anchor === undefined) return
+    const saved = this.positionStore.save(this.anchor, this.workArea ?? normalizeWorkArea(undefined))
+    if (saved) this.logger(`window position saved at ${String(this.anchor.x)},${String(this.anchor.y)}`)
   }
 
   /**

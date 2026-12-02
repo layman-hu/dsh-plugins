@@ -21,14 +21,18 @@ export class PopupSession {
    * @param {() => number} options.nextSeq - monotonic question sequence.
    * @param {(line: string) => void} [options.log] - one-line diagnostics.
    * @param {() => Promise<void>} [options.onWindowClosed] - the user closed the Edge window.
+   * @param {boolean} [options.hideWhenDshFocused] - hide while DSH itself has focus (default true).
    */
-  constructor({ ctx, active, request, nextSeq, log, onWindowClosed }) {
+  constructor({ ctx, active, request, nextSeq, log, onWindowClosed, hideWhenDshFocused }) {
     this.ctx = ctx
     this.active = active
     this.request = request
     this.nextSeq = nextSeq
     this.log = log ?? (() => {})
     this.onWindowClosed = onWindowClosed ?? (async () => {})
+    this.hideWhenDshFocused = hideWhenDshFocused !== false
+    this.focusHidden = false
+    this.focusBusy = false
     this.height = undefined
     this.shown = false
     this.cleaned = false
@@ -70,7 +74,7 @@ export class PopupSession {
     const value = Number(height)
     if (!Number.isFinite(value)) return
     this.height = value
-    if (this.shown) {
+    if (this.shown && !this.focusHidden) {
       this.active.win.resize(value).catch((error) => this.log(`resize failed: ${String(error?.message ?? error)}`))
     }
   }
@@ -100,30 +104,116 @@ export class PopupSession {
     // An answer can only come from the page, but keep the window down if the batch
     // was already settled (or the timed wait expired) while it was being placed.
     if (this.answered || this.settled || request.signal?.aborted) return
+    this.shown = true
+    const focused = await this.#dshFocusedState()
+    if (focused === true) {
+      // DSH already owns the foreground: keep the popup down instead of flashing
+      // it. The page handshake above completed, so a later `restoreFromFocus`
+      // only has to show the already-rendered window.
+      this.focusHidden = true
+      active.server.sendEvent('hidden', { reason: 'dsh-focused', visible: false })
+      this.#startWatch()
+      this.log('popup held hidden because DSH already has focus; it appears when DSH loses focus')
+      return
+    }
     await active.win.show(this.height ?? 320)
     active.server.sendEvent('shown', {
       visible: active.win.visible === true,
       topmost: active.win.topmost === true,
       rect: active.win.rect ?? null
     })
-    this.shown = true
+    this.#startWatch()
+    this.log(`popup shown (questions=${String(request.questions.length)}, height=${String(this.height ?? 320)})`)
+  }
+
+  /**
+   * One watchdog tick (also called directly by tests): geometry/drag sync, then
+   * the DSH-focus state machine. Never settles the question — focus only changes
+   * window visibility.
+   * @returns {Promise<void>} resolves after this tick.
+   */
+  async poll() {
+    if (this.cleaned || this.answered || this.settled) return
+    const active = this.active
+    const probe = typeof active.win.syncGeometry === 'function' ? active.win.syncGeometry() : active.win.status()
+    const status = await probe.catch((error) => {
+      this.log(`geometry probe failed: ${String(error?.message ?? error)}`)
+      return undefined
+    })
+    if (status?.exists === false) {
+      this.windowGone = true
+      this.resolveDismiss()
+      return
+    }
+    // Chromium may drop WS_EX_TOPMOST while it settles a freshly shown window;
+    // keep the popup above the user's windows for its whole short life.
+    if (status?.visible === true && status?.topmost !== true && this.topmostRetries < 25) {
+      this.topmostRetries += 1
+      active.win.reassertTopmost().catch(() => {})
+    }
+    await this.#syncFocusVisibility()
+  }
+
+  /** Start the 500 ms watchdog (geometry + focus; one timer, no high-frequency polling). */
+  #startWatch() {
     this.watch = setInterval(() => {
-      active.win.status().then((status) => {
-        if (status?.exists === false) {
-          this.windowGone = true
-          this.resolveDismiss()
-          return
-        }
-        // Chromium may drop WS_EX_TOPMOST while it settles a freshly shown window;
-        // keep the popup above the user's windows for its whole short life.
-        if (status?.visible === true && status?.topmost !== true && this.topmostRetries < 25) {
-          this.topmostRetries += 1
-          active.win.reassertTopmost().catch(() => {})
-        }
-      }).catch(() => {})
+      this.poll().catch((error) => this.log(`watchdog failed: ${String(error?.message ?? error)}`))
     }, WATCH_MS)
     if (typeof this.watch.unref === 'function') this.watch.unref()
-    this.log(`popup shown (questions=${String(request.questions.length)}, height=${String(this.height ?? 320)})`)
+  }
+
+  /**
+   * Focus state machine: DSH focused -> hide (keep the request waiting); DSH not
+   * focused -> restore at the remembered position/height. Unknown focus state is
+   * fail-open (leave the window as it is).
+   * @returns {Promise<void>} resolves after the transition.
+   */
+  async #syncFocusVisibility() {
+    if (!this.hideWhenDshFocused || typeof this.active.win.isDshFocused !== 'function') return
+    if (this.focusBusy) return
+    this.focusBusy = true
+    try {
+      const focused = await this.#dshFocusedState()
+      if (focused === undefined) return
+      if (focused === true) {
+        if (this.focusHidden) return
+        if (typeof this.active.win.hideForFocus === 'function') await this.active.win.hideForFocus()
+        else await this.active.win.hide()
+        this.focusHidden = true
+        this.active.server.sendEvent('hidden', { reason: 'dsh-focused', visible: false })
+        this.log('popup hidden because DSH gained focus (the question is still waiting)')
+        return
+      }
+      if (!this.focusHidden) return
+      this.focusHidden = false
+      if (typeof this.active.win.restoreFromFocus === 'function') await this.active.win.restoreFromFocus(this.height)
+      else await this.active.win.show(this.height ?? 320)
+      const win = this.active.win
+      this.active.server.sendEvent('shown', {
+        reason: 'dsh-unfocused',
+        visible: win.visible === true,
+        topmost: win.topmost === true,
+        rect: win.rect ?? null
+      })
+      this.log('popup restored because DSH lost focus')
+    } finally {
+      this.focusBusy = false
+    }
+  }
+
+  /**
+   * Best-effort "is DSH focused"; undefined when disabled, unsupported, or the
+   * probe failed (callers treat undefined as fail-open).
+   * @returns {Promise<boolean | undefined>} focus state.
+   */
+  async #dshFocusedState() {
+    if (!this.hideWhenDshFocused || typeof this.active.win.isDshFocused !== 'function') return undefined
+    try {
+      return await this.active.win.isDshFocused()
+    } catch (error) {
+      this.log(`focus probe failed: ${String(error?.message ?? error)}`)
+      return undefined
+    }
   }
 
   /**
@@ -175,6 +265,7 @@ export class PopupSession {
     this.active.server.sendEvent('hidden', { reason, visible: false })
     this.active.server.end(reason)
     this.shown = false
+    this.focusHidden = false
     if (this.windowGone) {
       this.log('popup window was closed by the user; the browser will be relaunched')
       await this.onWindowClosed()
@@ -192,6 +283,7 @@ export class PopupSession {
       try { await this.active.win.hide() } catch { /* best effort */ }
       this.shown = false
     }
+    this.focusHidden = false
   }
 }
 

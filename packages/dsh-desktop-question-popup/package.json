@@ -1,6 +1,6 @@
 {
   "name": "@layman-hu/dsh-desktop-question-popup",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Windows desktop popup that mirrors DSH ask_user_question in a bottom-right always-on-top window; whichever side answers first ends the other.",
   "type": "module",
   "license": "MIT",

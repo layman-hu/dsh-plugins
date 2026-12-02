@@ -73,7 +73,7 @@ plugin_manager install_bundle  target=git+https://github.com/layman-hu/dsh-plugi
 npm (after publishing):
 
 ```
-plugin_manager install_bundle  target=@layman-hu/dsh-desktop-question-popup@0.1.0
+plugin_manager install_bundle  target=@layman-hu/dsh-desktop-question-popup@0.1.1
 ```
 
 Both paths mount the package's `cordis.patch.yml`; no agent preset or

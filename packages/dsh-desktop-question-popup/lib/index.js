@@ -79,6 +79,18 @@ export function normalizeConfig(config) {
   const raw = config !== null && typeof config === 'object' && !Array.isArray(config) ? config : {}
   const positive = (value, fallback) => (Number.isInteger(value) && value > 0 ? value : fallback)
   const nonNegative = (value, fallback) => (Number.isInteger(value) && value >= 0 ? value : fallback)
+  const focusProcesses = Array.isArray(raw.dshFocusProcesses)
+    ? raw.dshFocusProcesses
+      .filter((entry) => typeof entry === 'string' && entry.trim().length > 0)
+      .map((entry) => entry.trim())
+    : []
+  const seenFocus = new Set()
+  const uniqueFocus = focusProcesses.filter((entry) => {
+    const key = entry.toLowerCase()
+    if (seenFocus.has(key)) return false
+    seenFocus.add(key)
+    return true
+  })
   return {
     enabled: raw.enabled !== false,
     shadowTimedTool: raw.shadowTimedTool !== false,
@@ -87,6 +99,9 @@ export function normalizeConfig(config) {
     minHeight: positive(raw.minHeight, 240),
     maxHeight: positive(raw.maxHeight, 620),
     margin: nonNegative(raw.margin, 12),
+    rememberPosition: raw.rememberPosition !== false,
+    hideWhenDshFocused: raw.hideWhenDshFocused !== false,
+    dshFocusProcesses: uniqueFocus.length > 0 ? uniqueFocus : ['DeepSeek Harness'],
     edgePath: typeof raw.edgePath === 'string' && raw.edgePath.length > 0 ? raw.edgePath : undefined,
     shellPath: typeof raw.shellPath === 'string' && raw.shellPath.length > 0 ? raw.shellPath : undefined,
     userDataDir: typeof raw.userDataDir === 'string' && raw.userDataDir.length > 0 ? raw.userDataDir : DEFAULT_USER_DATA_DIR,
@@ -128,7 +143,7 @@ export async function apply(ctx, config) {
     log(line)
   }
 
-  log(`plugin applied (enabled=${String(cfg.enabled)}, shadowTimedTool=${String(cfg.shadowTimedTool)}, timeout=${String(cfg.timeout)})`)
+  log(`plugin applied (enabled=${String(cfg.enabled)}, shadowTimedTool=${String(cfg.shadowTimedTool)}, timeout=${String(cfg.timeout)}, hideWhenDshFocused=${String(cfg.hideWhenDshFocused)})`)
 
   let gui
   let guiPromise
@@ -175,6 +190,8 @@ export async function apply(ctx, config) {
           minHeight: cfg.minHeight,
           maxHeight: cfg.maxHeight,
           margin: cfg.margin,
+          rememberPosition: cfg.rememberPosition,
+          dshFocusProcesses: cfg.dshFocusProcesses,
           debugPort: cfg.debugPort > 0 ? cfg.debugPort : undefined,
           logger: log
         })
@@ -214,6 +231,7 @@ export async function apply(ctx, config) {
       request,
       nextSeq: () => ++seq,
       log,
+      hideWhenDshFocused: cfg.hideWhenDshFocused,
       onWindowClosed: teardownGui
     })
     session = opened

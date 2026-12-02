@@ -13,7 +13,11 @@ DSH 的 `ask_user_question` 原本只在 DSH 窗口内等待。本 bundle 为它
 - 问题渲染在主屏右下角的小窗口中，深色 DSH 风格，并且置顶显示；
 - 窗口里显示与 DSH 卡片相同的题目、选项、自定义回答框和倒计时；
 - 在弹窗里提交 → 该答案返回给模型，DSH 卡片消失；在 DSH 界面作答 → 弹窗隐藏；
-- 关闭弹窗（点关闭按钮或按 Esc）**不产生答案**：DSH 继续等待，你仍可在 DSH 界面作答。
+- 关闭弹窗（点关闭按钮或按 Esc）**不产生答案**：DSH 继续等待，你仍可在 DSH 界面作答；
+- 弹窗**可以拖动**：拖动后的位置在同一问题内不会因页面高度变化被拉回，会被记住供后续提问沿用
+  （跨 DSH 重启也有效），拖出工作区会自动收回可见范围；
+- **DSH 窗口在前台时弹窗自动隐藏**，DSH 失焦后自动恢复：焦点变化**不产生答案、不结束请求**，
+  DSH 界面里的提问卡片始终可答（可用 `hideWhenDshFocused: false` 恢复旧行为）。
 
 弹窗在**第一次提问时**才懒启动（常驻 helper 进程 + Edge `--app` 窗口），空闲时隐藏，
 bundle 被停用/卸载时整体清理。
@@ -66,7 +70,7 @@ plugin_manager install_bundle  target=git+https://github.com/layman-hu/dsh-plugi
 npm（包发布到 npm 之后）：
 
 ```
-plugin_manager install_bundle  target=@layman-hu/dsh-desktop-question-popup@0.1.0
+plugin_manager install_bundle  target=@layman-hu/dsh-desktop-question-popup@0.1.1
 ```
 
 两种方式都会挂载本 bundle 的 `cordis.patch.yml`（只有一条 host 平面行），
@@ -84,11 +88,20 @@ plugin_manager install_bundle  target=@layman-hu/dsh-desktop-question-popup@0.1.
 | `width` | `460` | 窗口宽度（DIP） |
 | `minHeight` / `maxHeight` | `240` / `620` | 内容高度夹取范围（DIP） |
 | `margin` | `12` | 距工作区右边/下边的余量（DIP） |
+| `rememberPosition` | `true` | 记住你拖动后的弹窗位置（状态文件 `%TEMP%\dsh-question-popup\window-position.json`）；设 `false` 则每次提问都回到右下角 |
+| `hideWhenDshFocused` | `true` | DSH 窗口在前台时隐藏弹窗、失焦后自动恢复；焦点变化不产生答案、不结束请求（`false` = 旧的始终可见行为） |
+| `dshFocusProcesses` | `["DeepSeek Harness"]` | 视为“DSH 前台”的进程名列表（大小写不敏感，可带 `.exe`） |
 | `edgePath` | 自动探测 | `msedge.exe` 路径 |
 | `shellPath` | 自动探测 | helper 宿主（优先 `pwsh.exe`，否则 `powershell.exe`） |
 | `userDataDir` | `%TEMP%\dsh-question-popup\edge-profile` | 专用 Edge profile |
 | `logFile` | `%TEMP%\dsh-question-popup\popup.log` | 单行诊断日志 |
 | `debugPort` | `0` | 非 0 时在该本机端口暴露 Chromium DevTools（仅开发用） |
+
+重置位置：状态文件只在插件**启动/重载**时读取一次，**热删不会立即生效**——删除
+`%TEMP%\dsh-question-popup\window-position.json` 后，需要重载插件（把 profile 里本插件 entry 的
+`id` 与 `?rev=` 同时+1）或重启 DSH，下一次提问才会回到右下角；`rememberPosition: false` 同样在
+下次重载后生效（之后不读不写）。2026-11-10 E2E 实测：删除状态文件 + bump `?rev` 后，
+新弹窗回到右下角 1235,609。
 
 ## 行为与语义边界
 
@@ -100,6 +113,8 @@ plugin_manager install_bundle  target=@layman-hu/dsh-desktop-question-popup@0.1.
 | 弹窗不可用（非 Windows／找不到 Edge／helper 起不来／页面没就绪） | 记一次原因，之后只走原生对话框；不阻塞、不抛给工具 |
 | 用户关闭弹窗 | 不产生答案；DSH 继续等待，仍可在 DSH 界面作答 |
 | 弹窗未结束时又来一个问题 | 第二个走原生对话框（不叠窗口） |
+| 用户拖动弹窗（标题栏） | **不会被拉回**：同一问题内页面高度变化只改高度、保持你放的左上角；位置会被记住供后续提问沿用；拖出工作区会被收回 |
+| DSH 窗口获得焦点 | 弹窗自动隐藏（**不产生答案、不结束请求**，DSH 原生卡片照常可答）；DSH 失焦后自动恢复显示（保持位置/高度/置顶） |
 | timed 等待超时 | 工具返回 `{ pending: true, callId, message }`，弹窗隐藏 |
 | bundle 被停用/卸载 | 影子注册移除，自动恢复内置 legacy 工具 |
 

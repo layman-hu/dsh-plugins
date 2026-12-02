@@ -4,7 +4,10 @@
 #   request : {"id":1,"op":"ping"}                                 (id echoes back)
 #   response: {"id":1,"ok":true,"result":{...}} / {"id":1,"ok":false,"error":"..."}
 #
-# Ops: ping / workarea / find / show / hide / place / rect / status / list / quit
+# Ops: ping / workarea / find / show / hide / place / rect / status / list / foreground / quit
+#
+# `foreground` is read-only: it reports which window/process currently owns the
+# foreground (used to hide the popup while DSH itself is focused).
 #
 # The window is located by title prefix ("DSH") among top-level windows whose class
 # is Chrome_WidgetWin_1 (Edge/Chromium app window), restricted to a ProcessId when
@@ -57,6 +60,7 @@ public static class DshWin {
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowTextW(IntPtr hWnd, StringBuilder text, int max);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassNameW(IntPtr hWnd, StringBuilder text, int max);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool SystemParametersInfo(uint action, uint param, out RECT rect, uint winIni);
 
     public static string Title(IntPtr hWnd) {
@@ -131,6 +135,27 @@ function Get-RectOf([IntPtr]$handle) {
   }
 }
 
+function Get-ForegroundWindowInfo {
+  $handle = [DshWin]::GetForegroundWindow()
+  if ($handle -eq [IntPtr]::Zero) {
+    return @{ hwnd = 0; pid = 0; processName = ''; title = ''; class = '' }
+  }
+  $pidValue = [int][DshWin]::ProcessId($handle)
+  $processName = ''
+  try {
+    $processName = [string](Get-Process -Id $pidValue -ErrorAction Stop).ProcessName
+  } catch {
+    $processName = ''
+  }
+  return @{
+    hwnd        = [int64]$handle.ToInt64()
+    pid         = $pidValue
+    processName = $processName
+    title       = [DshWin]::Title($handle)
+    class       = [DshWin]::ClassOf($handle)
+  }
+}
+
 function Find-PopupWindow([string]$prefix, [int]$processId) {
   $best = $null
   foreach ($handle in [DshWin]::AllWindows()) {
@@ -145,8 +170,7 @@ function Find-PopupWindow([string]$prefix, [int]$processId) {
   return $best
 }
 
-function Describe-Window($handle) {
-  if ($null -eq $handle) {
+function Describe-Window($handle) {  if ($null -eq $handle) {
     return @{ hwnd = 0; exists = $false; visible = $false; topmost = $false; title = ''; processId = 0; rect = $null }
   }
   $ptr = $handle
@@ -253,6 +277,9 @@ while (-not $quit) {
       }
       'status' {
         $result = Describe-Window (ConvertTo-Handle $request.hwnd)
+      }
+      'foreground' {
+        $result = Get-ForegroundWindowInfo
       }
       'list' {
         $rows = @()
