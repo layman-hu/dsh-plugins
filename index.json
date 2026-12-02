@@ -96,12 +96,12 @@
       },
       "versions": [
         {
-          "version": "0.1.0",
-          "publishTimestamp": 1793982239,
+          "version": "0.1.1",
+          "publishTimestamp": 1796225990,
           "source": {
             "type": "git",
             "url": "https://github.com/layman-hu/dsh-plugins",
-            "commit": "d02dfa5b1b99108d4b3db344bad5aae916b58c98",
+            "commit": "df349150936d0e9adc21b0d7c61aaef67b43f6a5",
             "path": "packages/dsh-desktop-question-popup"
           },
           "engines": {
